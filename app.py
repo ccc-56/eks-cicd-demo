@@ -2,7 +2,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-APP_VERSION = "v3.0.0"
+APP_VERSION = "bad-version"
 
 
 def build_payload():
