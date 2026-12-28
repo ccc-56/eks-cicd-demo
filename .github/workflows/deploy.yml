@@ -1,0 +1,77 @@
+name: CI/CD to AWS EKS
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+# OIDC 换取 AWS 临时凭证必须声明 id-token: write
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-1
+  EKS_CLUSTER_NAME: url-shortener-eks
+  ECR_REPOSITORY: demo/cicd-app
+
+jobs:
+  # ========== 阶段 1：CI（代码检查 + 单元测试） ==========
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check & unit test
+        run: |
+          python3 -m py_compile app.py test_app.py
+          python3 test_app.py
+
+  # ========== 阶段 2：CD（仅 main 分支推送且 CI 通过后执行） ==========
+  cd:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC (no static keys!)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push Docker image with immutable git SHA tag
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          docker build --build-arg APP_COMMIT="${IMAGE_TAG:0:7}" -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "image=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
+
+      - name: Deploy to EKS & wait for rollout
+        env:
+          IMAGE_URI: ${{ steps.build-image.outputs.image }}
+        run: |
+          sed "s|IMAGE_PLACEHOLDER|${IMAGE_URI}|g" k8s/deployment.yaml | kubectl apply -f -
+          kubectl -n cicd-demo rollout status deployment/cicd-app --timeout=180s
+          kubectl -n cicd-demo get pods -o wide
